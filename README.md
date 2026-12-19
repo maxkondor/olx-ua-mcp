@@ -107,12 +107,42 @@ olx watch add gpu --query "rtx 3060" --city-id 268
 olx watch check gpu             # only never-seen ads
 ```
 
+## How requests are made (transport chain)
+
+Plain Python HTTP is not the first choice here: OLX's bot filter fingerprints the TLS
+handshake, not the source IP — from a datacenter host the very same
+`GET /api/v1/offers` answers **200** to system `curl` (HTTP/2) and **403**
+`Request blocked` to `httpx`, `urllib` or `requests`, even with `http2=True`
+(`curl --http1.1` gets 403 as well). A silent fallback to the HTML parser in that
+situation returns degraded ads — `id=0`, no numeric price, date glued to the city,
+watch dedup broken — so the REST call itself has to go through a transport that
+works. Routes are tried in order:
+
+| Route | What it does |
+|---|---|
+| `curl` (default, first) | shells out to system `curl` (HTTP/2, your `User-Agent` + `X-Sitecode`/`Version` headers) |
+| `jina` (default, second) | retries the same URL through the `r.jina.ai` reader proxy, which fetches from its own IP — the rescue route when OLX answers 403/429 to your IP |
+| `httpx` | the plain client — right choice on a residential IP |
+
+A route is skipped when it answers 401/403/429/5xx, errors out, or returns a body that
+is not JSON (an interstitial page). `404` is a real answer and is passed straight through.
+When every route fails, the error names each one: `all routes failed: curl: HTTP 403; jina: ...`.
+The HTML fallback scrapes with the same chain minus `jina` (the proxy returns markdown,
+which the BeautifulSoup selectors cannot read). `curl` must be on `PATH` (or set
+`Config(curl_path=...)`).
+
+```shell
+OLX_TRANSPORT_CHAIN=curl,jina olx search "монітор LCD"   # default
+OLX_TRANSPORT_CHAIN=jina       olx search "монітор LCD"   # proxy only
+OLX_TRANSPORT_CHAIN=httpx      olx search "монітор LCD"   # plain client
+```
+
 ## Development
 
 ```shell
 git clone https://github.com/maxkondor/olx-ua-mcp && cd olx-ua-mcp
 uv sync --dev
-uv run pytest                   # 36 offline tests, no network (CI: Python 3.10–3.14)
+uv run pytest                   # 49 offline tests, no network (CI: Python 3.10–3.14)
 uv run python scripts/smoke_mcp.py
 ```
 
@@ -133,7 +163,7 @@ version badges are rendered from the tagged commit, so a README change needs a r
 src/olxscraper/
   models.py      pydantic models (REST JSON mapping)
   config.py      endpoint/version/headers knobs
-  backends/      rest.py (primary), html.py (fallback), base.py (protocol)
+  backends/      rest.py (primary), html.py (fallback), transport.py (curl/jina/httpx chain), base.py (protocol)
   policy.py      rate limiter, retry, TTL cache (injectable clocks for tests)
   store.py       SQLite: seen-ads dedup + saved watches
   service.py     facade shared by CLI and MCP

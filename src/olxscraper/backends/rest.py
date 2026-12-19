@@ -8,34 +8,59 @@ Pagination: 40 offers per page, links.next is signed/short-lived, so we page by 
 """
 from __future__ import annotations
 
+import json
+
 import httpx
 
 from ..config import Config
 from ..models import AdFull, Category, SearchFilters
 from .base import BlockedError, NotFoundError, OlxError
+from .transport import TransportFailure
 
 PAGE_SIZE = 40
 
 
 class RestClient:
-    def __init__(self, cfg: Config, client: httpx.AsyncClient | None = None, limiter=None):
+    def __init__(self, cfg: Config, client: httpx.AsyncClient | None = None, limiter=None,
+                 transport=None):
         self.cfg = cfg
-        self._client = client or httpx.AsyncClient(timeout=cfg.timeout_s)
+        # tests inject an httpx.AsyncClient (MockTransport); production either passes
+        # an explicit transport or falls back to the configured route chain.
+        self._client = client
+        self._transport = transport
         self._limiter = limiter
 
     async def _get_json(self, url: str, params: dict | None = None) -> dict:
         if self._limiter:
             await self._limiter.acquire()
-        try:
-            resp = await self._client.get(url, params=params, headers=self.cfg.headers)
-        except httpx.TransportError as exc:
-            raise OlxError(f"transport error: {exc}") from exc
-        if resp.status_code in (401, 403, 429):
-            raise BlockedError(f"HTTP {resp.status_code} from {url}", status=resp.status_code)
-        if resp.status_code == 404:
+        if self._client is not None:
+            try:
+                resp = await self._client.get(url, params=params, headers=self.cfg.headers)
+            except httpx.TransportError as exc:
+                raise OlxError(f"transport error: {exc}") from exc
+            status_code, text = resp.status_code, resp.text
+        else:
+            transport = self._transport
+            if transport is None:
+                from .transport import build_transport
+                transport = self._transport = build_transport(self.cfg)
+            try:
+                res = await transport.fetch(url, params, self.cfg.headers, expect_json=True)
+            except TransportFailure as exc:
+                if exc.status in (401, 403, 429):
+                    raise BlockedError(str(exc), status=exc.status) from exc
+                raise OlxError(f"transport error: {exc}") from exc
+            status_code, text = res.status_code, res.text
+        if status_code in (401, 403, 429):
+            raise BlockedError(f"HTTP {status_code} from {url}", status=status_code)
+        if status_code == 404:
             raise NotFoundError(url)
-        resp.raise_for_status()
-        return resp.json()
+        if status_code >= 400:
+            raise OlxError(f"HTTP {status_code} from {url}")
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise OlxError(f"non-JSON response from {url}") from exc
 
     @staticmethod
     def build_params(filters: SearchFilters, offset: int = 0) -> dict:

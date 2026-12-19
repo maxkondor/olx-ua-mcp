@@ -13,24 +13,43 @@ from bs4 import BeautifulSoup
 from ..config import Config
 from ..models import AdFull, AdSummary, Category, Location, Price, SearchFilters
 from .base import BlockedError, OlxError
+from .transport import TransportFailure
 
 _ID_URL_RE = re.compile(r"-ID(\w+)\.html")
 
 
+def html_routes(cfg: Config) -> tuple[str, ...]:
+    """Routes usable for HTML scraping: every configured one except the reader
+    proxy (it returns markdown, which the bs4 selectors cannot read)."""
+    routes = tuple(n for n in cfg.transport_chain if n.strip().lower() != "jina")
+    return routes or ("httpx",)
+
+
 class HtmlBackend:
-    def __init__(self, cfg: Config, client=None):
+    def __init__(self, cfg: Config, client=None, transport=None):
         self.cfg = cfg
         self._client = client  # httpx.AsyncClient injected (tests reuse mocks)
+        self._transport = transport
 
     async def _get_html(self, url: str) -> str:
-        if self._client is None:
-            import httpx
-            self._client = httpx.AsyncClient(timeout=self.cfg.timeout_s, follow_redirects=True)
-        resp = await self._client.get(url, headers={"User-Agent": self.cfg.user_agent})
-        if resp.status_code in (401, 403, 429):
-            raise BlockedError(f"HTTP {resp.status_code} from {url}")
-        resp.raise_for_status()
-        return resp.text
+        headers = {"User-Agent": self.cfg.user_agent, "Accept-Language": self.cfg.language}
+        if self._client is None and self._transport is None:
+            from .transport import build_transport
+            self._transport = build_transport(self.cfg, names=html_routes(self.cfg))
+        if self._client is not None:
+            resp = await self._client.get(url, headers=headers)
+            status, text = resp.status_code, resp.text
+        else:
+            try:
+                res = await self._transport.fetch(url, None, headers)
+            except TransportFailure as exc:
+                raise BlockedError(f"transport error: {exc}") from exc
+            status, text = res.status_code, res.text
+        if status in (401, 403, 429):
+            raise BlockedError(f"HTTP {status} from {url}", status=status)
+        if status >= 400:
+            raise OlxError(f"HTTP {status} from {url}")
+        return text
 
     async def categories(self, html: str | None = None) -> list[Category]:
         html = html if html is not None else await self._get_html(self.cfg.base_url + "/uk/")

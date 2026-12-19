@@ -7,6 +7,7 @@ from pathlib import Path
 from .backends.base import BlockedError, NotFoundError, OlxError
 from .backends.html import HtmlBackend
 from .backends.rest import RestClient
+from .backends.transport import build_transport
 from .config import Config
 from .models import AdFull, AdSummary, Category, SearchFilters
 from .policy import RateLimiter, RetryTransport, TTLCache
@@ -31,7 +32,8 @@ class OlxService:
         self.store = Store(db_path if db_path is not None else _DEFAULT_DB)
         self.limiter = RateLimiter(self.cfg.rate_interval_s)
         self.retry = RetryTransport(is_transient=_is_transient)
-        self.rest = RestClient(self.cfg, client=http_client, limiter=self.limiter)
+        self.rest = RestClient(self.cfg, client=http_client, limiter=self.limiter,
+                               transport=build_transport(self.cfg) if http_client is None else None)
         self.html = HtmlBackend(self.cfg, client=http_client)
         self._cache = TTLCache(self.cfg.cache_ttl_s)
 
